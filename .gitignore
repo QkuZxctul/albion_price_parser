@@ -1,0 +1,6 @@
+venv
+op_data/decrypted/
+op_data/events/
+op_data/request/
+op_data/responce/
+**__pycache__
