@@ -143,7 +143,16 @@ AlbEnumRegions(
                 break;
             }
 
-            if (mbi.State == MEM_COMMIT && emitted < ALB_MAX_REGIONS)
+            /*
+            *   Guard against pass-1/pass-2 drift: the game can commit new
+            *   regions between the two walks, so `emitted` must never exceed
+            *   the tmp buffer allocated with the pass-1 count (`required`).
+            *   Otherwise this is a non-paged pool overflow -> delayed
+            *   KERNEL_MODE_HEAP_CORRUPTION (0x13A).
+            */
+            if (mbi.State == MEM_COMMIT &&
+                emitted < ALB_MAX_REGIONS &&
+                (emitted + 1) * sizeof(ALB_REGION_INFO) <= required)
             {
                 out[emitted].Base    = (UINT64)mbi.BaseAddress;
                 out[emitted].Size    = (UINT64)mbi.RegionSize;

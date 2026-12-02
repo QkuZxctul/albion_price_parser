@@ -25,9 +25,10 @@ def end():
 keyboard.add_hotkey("f8", end)
 
 if __name__ == '__main__':
-    # refresh_keys()
-    # sniff_thread = threading.Thread(target=start_sniffing, daemon=True)
-    # sniff_thread.start()
-    start_sniffing()
-    input()
-    # run(main())
+    refresh_keys()
+    sniff_thread = threading.Thread(target=start_sniffing, args=['CloudflareWARP'], daemon=True)
+    sniff_thread.start()
+    # start_sniffing('happ-xray')
+    # start_sniffing('CloudflareWARP')
+    # input()
+    run(main())

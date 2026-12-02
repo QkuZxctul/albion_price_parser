@@ -59,6 +59,9 @@ DEVICE_PATH = "\\\\.\\AlbionReader"
 
 FILE_DEVICE_UNKNOWN = 0x22
 METHOD_BUFFERED = 0
+METHOD_OUT_DIRECT = 2
+METHOD_IN_DIRECT = 1
+METHOD_NEITHER = 3
 FILE_ANY_ACCESS = 0
 
 _IOCTL_BASE = 0x9E0
@@ -89,6 +92,7 @@ PAGE_EXECUTE_READWRITE = 0x40
 
 MEM_MAPPED = 0x40000
 MEM_PRIVATE = 0x20000
+MEM_IMAGE = 0x1000000
 
 USER_MAX = 0x00007FFFFFFEFFFF
 
@@ -474,17 +478,27 @@ def _readable_mapped(r: Region) -> bool:
     return r.type == MEM_MAPPED and r.protect in (PAGE_READONLY, PAGE_EXECUTE_READ)
 
 
+def _readable_image(r: Region) -> bool:
+    return r.type == MEM_IMAGE and r.protect in (PAGE_READONLY, PAGE_EXECUTE_READ)
+
+
+def _readable_static(r: Region) -> bool:
+    return _readable_mapped(r) or _readable_image(r)
+
+
 def _writable_private(r: Region) -> bool:
     return r.type == MEM_PRIVATE and r.protect in (PAGE_READWRITE, PAGE_EXECUTE_READWRITE)
 
 
 def _find_string_addrs(drv: _TransportBase, pid: int, regions: List[Region],
                        needle: bytes) -> Set[int]:
-    """Addresses of `needle` inside read-only MEM_MAPPED regions (metadata blob)."""
+    """Addresses of `needle` inside read-only MEM_MAPPED/MEM_IMAGE regions
+    (metadata blob и секции GameAssembly.dll - имя класса может жить
+    в любом из двух мест)."""
     addrs: Set[int] = set()
     keep = len(needle) - 1
     for r in regions:
-        if not _readable_mapped(r):
+        if not _readable_static(r):
             continue
         carry = b""
         for addr, buf in drv.read_span(pid, r.base, r.size, overlap=keep):
@@ -545,9 +559,12 @@ def _find_klass_candidates(drv: _TransportBase, pid: int,
                            regions: List[Region]) -> List[Tuple[int, int]]:
     """
     klass candidates as (klass_addr, string_addr). klass->name lives at
-    +0x10, so a qword holding the "g80\\0" string address is klass + 0x10.
+    +0x10, so a qword holding the class-name string address is klass + 0x10.
+    Класс DH-провайдера в старых билдах назывался "g80", в новых - "g88",
+    ищем оба имени.
     """
-    strings = _find_string_addrs(drv, pid, regions, b"g80\x00")
+    # strings = _find_string_addrs(drv, pid, regions, b"g80\x00")
+    strings = _find_string_addrs(drv, pid, regions, b"g88\x00")
     if not strings:
         return []
 
@@ -779,8 +796,17 @@ class DriverManager:
 
     def close_driver(self) -> None:
         """Выгрузить драйвер (сервис остаётся зарегистрированным -
-        это позволяет избежать гонок marked-for-delete)."""
+        это позволяет избежать гонок marked-for-delete).
+
+        ВАЖНО: сначала закрываем хэндл устройства - открытый хэндл
+        держит выгрузку в STOP_PENDING до закрытия."""
         global _shared
+        drv, _shared = _shared, None
+        if drv is not None:
+            try:
+                drv.close()
+            except Exception:
+                pass
         try:
             driver_service_stop(self.service_name, remove=False)
         finally:

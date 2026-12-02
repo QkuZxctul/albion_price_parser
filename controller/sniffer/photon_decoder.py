@@ -151,9 +151,12 @@ def _read_count(buf: io.BytesIO) -> int:
 
 # ── Десериализация Protocol18 ────────────────────────────────────────
 def deserialize_parameter_table(data: bytes) -> Dict[int, Any]:
-    """Разбирает таблицу параметров: compressed-count | (key | typeCode | value)*"""
+    """Таблица параметров Protocol18: count:u8 | (key:u8 | typeCode:u8 | value)*"""
+    if not data:
+        return {}
     buf = io.BytesIO(data)
-    count = _read_count(buf)
+    count = data[0]
+    buf.read(1)
     params: Dict[int, Any] = {}
     for _ in range(count):
         if buf.tell() >= len(data):
@@ -396,7 +399,10 @@ def _deserialize_event_data_inner(buf: io.BytesIO) -> Dict[str, Any]:
 
 
 def _read_parameter_table_from_buf(buf: io.BytesIO) -> Dict[int, Any]:
-    count = _read_count(buf)
+    count_b = buf.read(1)
+    if not count_b:
+        return {}
+    count = count_b[0]
     params: Dict[int, Any] = {}
     for _ in range(count):
         if buf.tell() >= buf.getbuffer().nbytes:
@@ -428,9 +434,6 @@ GAME_EXE = "Albion-Online.exe"
 # SDK-цикл (загрузка драйвера + скан памяти + выгрузка) занимает ~2-3 с,
 # поэтому перечитывание ключей ограничено:
 _keys_ok_since = None   # когда последний раз что-то расшифровалось текущими ключами
-_last_refresh_t = 0.0   # когда последний раз запускали SDK-цикл
-_REFRESH_COOLDOWN = 30.0   # минимальная пауза между SDK-циклами, с
-_STALE_AFTER = 120.0       # если столько нет успешных расшифровок - ключи считаем устаревшими
 
 
 def _load_keys_from_memory():
@@ -442,6 +445,7 @@ def _load_keys_from_memory():
         import albion_key
     dm = albion_key.DriverManager()
     try:
+        dm.load_driver()
         keys = dm.get_keys()
         if keys:
             print(f"[KEY] ключи из памяти игры: {len(keys)}")
@@ -451,16 +455,16 @@ def _load_keys_from_memory():
     except Exception as e:
         print(f"[KEY] {e}")
         return None
+    finally:
+        try:
+            dm.close_driver()   # драйвер выгружается сразу после отработки
+        except Exception:
+            pass
 
 
 def refresh_keys():
-    """Одна попытка: запустить SDK и перечитать ключи из памяти игры.
-    Не чаще _REFRESH_COOLDOWN секунд."""
-    global _ENCRYPTION_KEYS, _last_refresh_t
-    now = time.monotonic()
-    if now - _last_refresh_t < _REFRESH_COOLDOWN:
-        return False
-    _last_refresh_t = now
+    print('refresh_keys')
+    global _ENCRYPTION_KEYS
     try:
         keys = _load_keys_from_memory()
     except Exception as e:
@@ -468,6 +472,7 @@ def refresh_keys():
         return False
     if keys:
         _ENCRYPTION_KEYS[:] = keys
+        print(_ENCRYPTION_KEYS)
         return True
     return False
 
@@ -479,7 +484,190 @@ def _unpad(plain: bytes) -> bytes:
     return plain
 
 
-def _decrypt_body_idx(data: bytes):
+# ── Разбор расшифрованных сообщений Protocol18 ───────────────────────
+# Стандарт Photon 18 (GpBinary):
+#   датаграмма: 12 Б заголовок + commandCount команд с длиной;
+#   надёжное сообщение: [0xF3][msgType][payload], msgType & 0x80 = AES;
+#   payload — обычная структура Protocol18:
+#     EventData:         code:u8, table
+#     OperationRequest:  code:u8, table
+#     OperationResponse: code:u8, returnCode:i16, debugMsg, table
+#   table: count:u8, затем (key:u8, type:u8, value)*
+#
+# Albion кладёт свой код события/операции в параметр 252/253, внешний
+# код при этом равен 1. Поэтому op = params[253/252], иначе первый байт.
+
+_LEGACY_MARKET_PREFIX = bytes.fromhex("0100000804004732")
+
+
+def _read_param_table(data: bytes, offset: int = 0):
+    """Строгая таблица параметров Protocol18 -> (params, end, ok)."""
+    if not (0 <= offset < len(data)):
+        return {}, offset, False
+    count = data[offset]
+    offset += 1
+    params: Dict[int, Any] = {}
+    for _ in range(count):
+        if offset + 2 > len(data):
+            return params, len(data), False
+        key = data[offset]
+        tc = data[offset + 1]
+        offset += 2
+        buf = io.BytesIO(data[offset:])
+        try:
+            params[key] = _deserialize(buf, tc)
+        except Exception:
+            return params, len(data), False
+        used = buf.tell()
+        # Типы-константы (None/False/True/Zero*) не занимают байт значения.
+        if used == 0 and tc not in (0, 8, 27, 28, 29, 30, 31, 32, 33, 34):
+            return params, len(data), False
+        offset += used
+    return params, offset, True
+
+
+def _has_error_value(value: Any, depth: int = 0) -> bool:
+    if depth > 3:
+        return False
+    if isinstance(value, str):
+        return value.startswith("ERROR")
+    if isinstance(value, (list, tuple)):
+        return any(_has_error_value(v, depth + 1) for v in value[:16])
+    if isinstance(value, dict):
+        return any(_has_error_value(v, depth + 1) for v in list(value.values())[:16])
+    return False
+
+
+def _parse_event(data: bytes):
+    if not data:
+        return None, {}, False
+    params, end, ok = _read_param_table(data, 1)
+    ok = ok and end == len(data) and not _has_error_value(params)
+    return data[0], params, ok
+
+
+def _parse_request(data: bytes):
+    if not data:
+        return None, {}, False
+    params, end, ok = _read_param_table(data, 1)
+    ok = ok and end == len(data) and not _has_error_value(params)
+    return data[0], params, ok
+
+
+def _parse_response(data: bytes):
+    if len(data) < 3:
+        return None, 0, "", {}, False
+    op = data[0]
+    return_code = struct.unpack("<h", data[1:3])[0]
+    buf = io.BytesIO(data[3:])
+    tc = buf.read(1)
+    debug_msg = ""
+    if tc:
+        try:
+            value = _deserialize(buf, tc[0])
+        except Exception:
+            return op, return_code, "", {}, False
+        if isinstance(value, str):
+            debug_msg = value
+    offset = 3 + buf.tell()
+    params, end, ok = _read_param_table(data, offset)
+    ok = ok and end == len(data) and not _has_error_value(params)
+    return op, return_code, debug_msg, params, ok
+
+
+def _message_valid(plain: bytes, msg_low: int) -> bool:
+    if not plain:
+        return False
+    if msg_low == MSG_EVENT:
+        _, params, ok = _parse_event(plain)
+        return ok and bool(params)
+    if msg_low in (MSG_RESPONSE, MSG_RESPONSE_ALT):
+        _, _, _, params, ok = _parse_response(plain)
+        return ok and (bool(params) or _looks_like_market(plain))
+    if msg_low in (MSG_REQUEST, 6):
+        _, params, ok = _parse_request(plain)
+        return ok and (bool(params) or _looks_like_market(plain))
+    return _looks_like_market(plain)
+
+
+def _looks_like_market(plain: bytes) -> bool:
+    if not plain:
+        return False
+    if plain.startswith(_LEGACY_MARKET_PREFIX):
+        return bool(_extract_json_records(plain))
+    return False
+
+
+def _extract_json_records(plain: bytes, params: Optional[Dict[int, Any]] = None):
+    """JSON-записи из параметров/тела (рынок Albion)."""
+    import json as _json
+
+    records: List[Any] = []
+    dec = _json.JSONDecoder()
+
+    def add_text(text: str):
+        pos = 0
+        while pos < len(text):
+            start = -1
+            for i in range(pos, len(text)):
+                if text[i] in "{[":
+                    start = i
+                    break
+            if start < 0:
+                return
+            try:
+                obj, end = dec.raw_decode(text, start)
+            except ValueError:
+                pos = start + 1
+                continue
+            if isinstance(obj, (dict, list)):
+                records.append(obj)
+            pos = end
+
+    if params:
+        for value in params.values():
+            if isinstance(value, str):
+                stripped = value.lstrip()
+                if stripped[:1] in ("{", "["):
+                    add_text(stripped)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str) and item.lstrip()[:1] in ("{", "["):
+                        add_text(item.lstrip())
+    if records:
+        return records
+
+    idx = plain.find(b'{"')
+    if idx < 0:
+        idx = plain.find(b'["')
+    if 0 <= idx <= 64:
+        add_text(plain[idx:].decode("utf-8", errors="ignore"))
+    return records
+
+
+def _op_from_message(kind: int, op: Optional[int], params: Dict[int, Any]) -> int:
+    if kind == MSG_EVENT:
+        code = params.get(252)
+        if isinstance(code, int) and 0 <= code <= 0xFFFF:
+            return code
+        return op if isinstance(op, int) else MSG_EVENT
+    code = params.get(253)
+    if isinstance(code, int) and 0 <= code <= 0xFFFF:
+        return code
+    return op if isinstance(op, int) else 0
+
+
+def _looks_decrypted(plain: bytes) -> bool:
+    for low in (MSG_EVENT, MSG_RESPONSE, MSG_REQUEST, MSG_RESPONSE_ALT):
+        try:
+            if _message_valid(plain, low):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _decrypt_body_idx(data: bytes, msg_low: Optional[int] = None):
     """AES-256-CBC, IV=0, PKCS#7; перебор известных ключей.
     Возвращает (тело, индекс ключа) или (None, -1)."""
     if not data:
@@ -489,203 +677,30 @@ def _decrypt_body_idx(data: bytes):
         return None, -1
     for idx, key in enumerate(_ENCRYPTION_KEYS):
         try:
-            plain = _unpad(AES.new(key, AES.MODE_CBC, b"\x00" * 16).decrypt(ct))
+            plain = _unpad(AES.new(key, AES.MODE_CBC, b"" + bytes(16)).decrypt(ct))
         except ValueError:
             continue
-        if _looks_decrypted(plain):
+        if msg_low is not None:
+            if _message_valid(plain, msg_low):
+                return plain, idx
+        elif _looks_decrypted(plain):
             return plain, idx
     return None, -1
 
 
-def _looks_decrypted(plain: bytes) -> bool:
-    """JSON рынка в начале тела — сильный признак; иначе чистая
-    Photon-таблица (без ERROR-маркеров мусорного разбора)."""
-    if not plain:
-        return False
-    head = plain[:64]
-    if b'{"' in head or b'["' in head:
-        return True
-    for cand in (plain[:400], plain[1:401]):
-        try:
-            params = deserialize_parameter_table(cand)
-        except Exception:
-            continue
-        if not isinstance(params, dict) or len(params) < 2:
-            continue
-        if not (253 in params or 252 in params):
-            continue
-        op = params.get(253, params.get(252))
-        if not isinstance(op, int) or not (0 <= op < 4096):
-            continue
-        bad = False
-        for v in list(params.values())[:8]:
-            if isinstance(v, str) and v.startswith("ERROR"):
-                bad = True
-                break
-            if isinstance(v, list):
-                if any(isinstance(x, str) and str(x).startswith("ERROR") for x in v[:8]):
-                    bad = True
-                    break
-        if not bad:
-            return True
-    return False
-
-
-def _extract_op_code(plain: bytes, msg_low: int) -> int:
-    """Код операции зашифрованного сообщения.
-
-    Тело = [0x01][...] Формат зависит от типа:
-    - события (wire=4): [01][таблица параметров] — настоящий код лежит
-      в параметре 252 (например, 602);
-    - ответы (wire=3, рынок): [01][заголовок 10 Б: ret-code, метки
-      времени...][JSON-записи] — код операции в теле отсутствует,
-      возвращается тип сообщения (2=request, 3=response, 4=event).
-    """
-    try:
-        if plain and plain[0] == 1 and len(plain) > 2:
-            params = deserialize_parameter_table(plain[1:])
-            if isinstance(params, dict):
-                op = params.get(253, params.get(252))
-                if isinstance(op, int) and 0 <= op < 65536:
-                    return op
-    except Exception:
-        pass
-    return msg_low
-
-
-def _extract_json_records(plain: bytes):
-    """Серия JSON-словарей из расшифрованного тела."""
-    import json as _json
-    records = []
-    idx = plain.find(b'{"')
-    if idx < 0:
-        idx = plain.find(b'["')
-    if idx < 0 or idx > 64:
-        return records
-    dec = _json.JSONDecoder()
-    text = plain[idx:].decode("utf-8", errors="ignore")
-    pos = 0
-    while pos < len(text) and len(records) < 100000:
-        brace = text.find("{", pos)
-        if brace < 0:
-            break
-        try:
-            obj, end = dec.raw_decode(text, brace)
-            records.append(obj)
-            pos = end
-        except ValueError:
-            pos = brace + 1
-    return records
-
-
-# ── Парсер Photon ────────────────────────────────────────────────────
-# ── Зашифрованные сообщения нового конверта (f3 8X) ──────────────────
-# После большого патча датаграммы сервера начинаются с 00 00 00, а
-# рыночные сообщения приходят записями f3 + (0x80|wire): f3 82/83/84.
-# После расшифровки это тела старого формата
-# [01][заголовок 10Б: 00 00, 08 04 00, константа 47 32][JSON-лоты].
-# AES-256-CBC, IV=0. Ключ лежит в памяти игры в managed byte[32]
-# (несколько копий); старое место (g80+0x48) после патча пусто, поэтому
-# ключ ищется сканом памяти (один раз за сессию игры).
-
-_F83_HDR = b"\x01\x00\x00\x08\x04\x00G2"   # первые 8Б расшифрованного тела
-_f83_key = None            # рабочий ключ (после первого успеха)
-_f83_key_cands = []        # кандидаты из последнего скана памяти
-_f83_key_t = 0.0           # когда сканили память
-_F83_KEY_RESCAN = 30.0     # пауза между сканами памяти, с
-
-
-def _scan_f83_key_candidates():
-    """Скан памяти игры: все managed byte[32] с высокой энтропией."""
-    global _f83_key_cands, _f83_key_t
-    _f83_key_t = time.monotonic()
-    try:
-        from . import albion_key
-    except ImportError:
-        import albion_key
-    try:
-        dm = albion_key.DriverManager()
-        dm.load_driver()
-    except Exception as e:
-        print(f"[ENC] драйвер недоступен: {e}")
-        _f83_key_cands = []
-        return
-    # ВАЖНО: драйвер НЕ выгружаем - он остаётся загруженным до конца сессии.
-    # Повторные load/unload после скана byte[32] однажды повесили выгрузку
-    # (STOP_PENDING навсегда); держим загруженным, как в старом флоу снифера.
-    try:
-        drv = albion_key._DeviceTransport()
-        pid = albion_key.find_pid_by_name(albion_key.GAME_EXE)
-        if not pid:
-            print("[ENC] игра не запущена")
-            _f83_key_cands = []
-            return
-        matches = drv.scan_memory(
-            struct.pack("<I", 32), pid,
-            filter_code=albion_key.SCAN_FILTER_PRIV_RW, align8=True)
-        # matches отсортированы по адресу: склеиваем близкие в спаны и
-        # читаем кусками по 64 КБ одним IOCTL, чтобы не делать 65k чтений
-        cands_set = set()
-        spans = []
-        span_start = None
-        prev = None
-        for m in matches:
-            if span_start is None:
-                span_start = m
-            elif m - prev > 4096:
-                spans.append((span_start, prev + 40))
-                span_start = m
-            prev = m
-        if span_start is not None:
-            spans.append((span_start, prev + 40))
-        mi = 0
-        n_matches = len(matches)
-        for s, e in spans:
-            pos = s
-            while pos < e:
-                chunk_end = min(e, pos + 65536)
-                data = drv.try_read(pid, pos, chunk_end - pos)
-                if data:
-                    while mi < n_matches and matches[mi] < pos:
-                        mi += 1
-                    while mi < n_matches and matches[mi] < chunk_end:
-                        m = matches[mi]
-                        off = m - pos + 8
-                        if off + 32 <= len(data):
-                            blob = data[off:off + 32]
-                            if sum(1 for b in blob if b) >= 24:
-                                cands_set.add(blob)
-                        mi += 1
-                pos = chunk_end
-        _f83_key_cands = list(cands_set)
-        print(f"[ENC] кандидатов-ключей из памяти: {len(_f83_key_cands)}")
-    except Exception as e:
-        print(f"[ENC] скан не удался: {e}")
-        _f83_key_cands = []
-
-
-def _decrypt_f83_body(body: bytes):
-    """Расшифровка тела записи f3 8X: AES-256-CBC (IV=0), PKCS#7.
-    Возвращает открытый текст или None (ключ не подошёл/не найден)."""
-    global _f83_key
-    ct = body[: (len(body) // 16) * 16]
-    if len(ct) < 32:
-        return None
-    now = time.monotonic()
-    if _f83_key is None and not _f83_key_cands and             now - _f83_key_t >= _F83_KEY_RESCAN:
-        _scan_f83_key_candidates()
-    for key in ([_f83_key] if _f83_key else []) + _f83_key_cands:
-        try:
-            pt = AES.new(key, AES.MODE_CBC, b"\x00" * 16).decrypt(ct)
-        except ValueError:
-            continue
-        if pt[:8] == _F83_HDR:
-            _f83_key = key
-            return _unpad(pt)
-    return None
+# ── Парсер Photon 18 ─────────────────────────────────────────────────
+_REFRESH_COOLDOWN = 8.0
+_last_refresh_attempt = 0.0
 
 
 class PhotonParser:
+    """Стандартный разбор потока Photon 18.
+
+    Один UDP-датаграмм = одна Photon-датаграмма. Поля длины задают
+    границы команд и сообщений: сканирование сигнатуры 0xF3 не нужно
+    и не используется.
+    """
+
     def __init__(
         self,
         on_request: Optional[Callable[[int, Dict[int, Any]], None]] = None,
@@ -694,130 +709,109 @@ class PhotonParser:
         on_encrypted: Optional[Callable[[int, List[dict]], None]] = None,
     ):
         self.pending_segments: Dict[int, Dict[str, Any]] = {}
-        self.segment_order: list[int] = []
+        self.segment_order: List[int] = []
         self.on_request = on_request
         self.on_response = on_response
         self.on_event = on_event
-        # вызывается списком уже расшифрованных и распарсенных JSON-словарей
         self.on_encrypted = on_encrypted
+        self.stats: Dict[str, int] = {
+            "datagrams": 0,
+            "bytes": 0,
+            "commands": 0,
+            "messages": 0,
+            "events": 0,
+            "requests": 0,
+            "responses": 0,
+            "encrypted": 0,
+            "encrypted_ok": 0,
+            "encrypted_fail": 0,
+            "json_records": 0,
+            "fragments": 0,
+            "fragments_ok": 0,
+            "malformed": 0,
+        }
+
+    def _stat(self, name: str, n: int = 1) -> None:
+        self.stats[name] = self.stats.get(name, 0) + n
+
+    def reset_stats(self) -> None:
+        for name in self.stats:
+            self.stats[name] = 0
+
+    def get_stats(self) -> Dict[str, int]:
+        return dict(self.stats)
 
     def receive_packet(self, payload: bytes) -> bool:
+        return self._receive_datagram(payload)
+
+    def receive_datagram(self, payload: bytes) -> bool:
+        return self._receive_datagram(payload)
+
+    def _receive_datagram(self, payload: bytes) -> bool:
+        self._stat("datagrams")
+        self._stat("bytes", len(payload))
         if len(payload) < PHOTON_HEADER_LENGTH:
+            self._stat("malformed")
             return False
 
-        # Новый конверт (после большого патча): серверные датаграммы
-        # начинаются с 00 00 00. Внутри - записи f3 + [04|0x80|wire];
-        # зашифрованные (f3 8X) несут старые JSON-тела -> on_encrypted.
-        if payload[0] == 0x00 and payload[1:3] == b"\x00\x00":
-            starts = [i for i in range(len(payload) - 2)
-                      if payload[i] == 0xF3 and
-                      (payload[i + 1] == 0x04 or payload[i + 1] & 0x80)]
-            for a, b in zip(starts, starts[1:] + [len(payload)]):
-                if not payload[a + 1] & 0x80:
-                    continue
-                wire = payload[a + 1] & 0x7F
-                plain = _decrypt_f83_body(payload[a + 2:b])
-                if plain is not None:
-                    self._dispatch_encrypted_plain(plain, wire)
-            return True
-
-        peer_id, challenge, ok = self._get_packet_identity(payload, 0)
-        if not ok:
+        flags = payload[2]
+        command_count = payload[3]
+        if command_count == 0:
+            self._stat("malformed")
             return False
-
-        first_len, is_terminal_encrypted, ok = self._get_packet_length(payload, 0)
-        if not ok:
-            return False
-
-        if is_terminal_encrypted or first_len == len(payload):
-            return self._receive_single_packet(payload)
-
-        ranges = [(0, first_len)]
-        off = first_len
-        framing_ok = True
-
-        while off < len(payload):
-            if not self._matches_identity(payload, off, peer_id, challenge):
-                framing_ok = False
-                break
-            length, is_terminal, valid = self._get_packet_length(payload, off)
-            if not valid:
-                framing_ok = False
-                break
-            ranges.append((off, length))
-            off += length
-            if is_terminal:
-                break
-
-        success = framing_ok
-        for offset, length in ranges:
-            if not self._receive_single_packet(payload[offset : offset + length]):
-                success = False
-        return success
-
-    def _receive_single_packet(self, payload: bytes) -> bool:
-        if len(payload) < PHOTON_HEADER_LENGTH:
-            return False
-
-        offset = 2  # peerId (2 bytes)
-        flags = payload[offset]
-        offset += 1
-        command_count = payload[offset]
-        offset += 1
-        offset += 8  # timestamp (4) + challenge (4)
 
         if flags == FLAG_ENCRYPTED:
-            self._handle_encrypted_packet(payload)
-            return False
+            return self._handle_encrypted_packet(payload)
 
+        offset = PHOTON_HEADER_LENGTH
         if flags == FLAG_CRC_ENABLED:
             if not self._available(payload, offset, CRC_FIELD_LENGTH):
+                self._stat("malformed")
                 return False
             crc = struct.unpack(">I", payload[offset : offset + 4])[0]
             offset += CRC_FIELD_LENGTH
             crc_payload = bytearray(payload)
-            for i in range(PHOTON_HEADER_LENGTH, PHOTON_HEADER_LENGTH + CRC_FIELD_LENGTH):
+            for i in range(PHOTON_HEADER_LENGTH, offset):
                 crc_payload[i] = 0
             if crc != self._calculate_crc(bytes(crc_payload)):
+                self._stat("malformed")
                 return False
 
         for _ in range(command_count):
-            new_offset, ok = self._handle_command(payload, offset)
+            offset, ok = self._handle_command(payload, offset)
             if not ok:
+                self._stat("malformed")
                 return False
-            offset = new_offset
 
-        return offset == len(payload)
+        if offset != len(payload):
+            self._stat("malformed")
+            return False
+        return True
 
-    def _handle_encrypted_packet(self, payload: bytes) -> None:
-        """FLAG_ENCRYPTED-датаграмма: тело после 12Б-заголовка шифруется целиком."""
-        plain = self._decrypt_with_refresh(payload[PHOTON_HEADER_LENGTH:])
+    def _handle_encrypted_packet(self, payload: bytes) -> bool:
+        plain = self._decrypt_with_refresh(payload[PHOTON_HEADER_LENGTH:], None)
         if plain is None:
-            return
+            return False
         rebuilt = bytearray(payload[:PHOTON_HEADER_LENGTH])
         rebuilt[2] = 0x00
         rebuilt += plain
-        self._receive_single_packet(bytes(rebuilt))
+        return self._receive_datagram(bytes(rebuilt))
 
-    def _decrypt_with_refresh(self, data: bytes):
-        """Расшифровка; SDK-цикл за новыми ключами - только если ключи
-        реально не работают (не чаще _REFRESH_COOLDOWN).
-        Сработавший ключ перемещается в начало списка - следующие
-        пакеты расшифровываются с первой попытки."""
-        plain, idx = _decrypt_body_idx(data)
+    def _decrypt_with_refresh(self, data: bytes, msg_low: Optional[int]):
+        global _keys_ok_since, _last_refresh_attempt
+        plain, idx = _decrypt_body_idx(data, msg_low)
         if plain is not None:
-            global _keys_ok_since
             _keys_ok_since = time.monotonic()
             self._promote_key(idx)
             return plain
-        # ключи не взяли этот пакет. Если свежими ключами уже что-то
-        # расшифровывалось - это просто не-рыночное зашифрованное сообщение,
-        # память игры не дёргаем.
         now = time.monotonic()
-        if _keys_ok_since is not None and (now - _keys_ok_since) < _STALE_AFTER:
+        if _keys_ok_since is not None and now - _keys_ok_since < _REFRESH_COOLDOWN:
             return None
+        if now - _last_refresh_attempt < _REFRESH_COOLDOWN:
+            return None
+        _last_refresh_attempt = now
         if refresh_keys():
-            plain, idx = _decrypt_body_idx(data)
+            plain, idx = _decrypt_body_idx(data, msg_low)
             if plain is not None:
                 _keys_ok_since = now
                 self._promote_key(idx)
@@ -826,206 +820,188 @@ class PhotonParser:
 
     @staticmethod
     def _promote_key(idx: int) -> None:
-        """Поднять сработавший ключ в начало _ENCRYPTION_KEYS."""
         if 0 < idx < len(_ENCRYPTION_KEYS):
             _ENCRYPTION_KEYS.insert(0, _ENCRYPTION_KEYS.pop(idx))
 
-    def _handle_command(self, src: bytes, offset: int) -> Tuple[int, bool]:
+    def _handle_command(self, src: bytes, offset: int):
         if not self._available(src, offset, COMMAND_HEADER_LENGTH):
             return offset, False
-
         cmd_type = src[offset]
-        offset += 1
-        offset += 1  # channelId
-        offset += 1  # commandFlags
-        offset += 1  # reserved byte
-        cmd_len = struct.unpack(">I", src[offset : offset + 4])[0]
-        offset += 4
-        offset += 4  # reliableSequenceNumber
-        cmd_len -= COMMAND_HEADER_LENGTH
-
-        if cmd_len < 0 or not self._available(src, offset, cmd_len):
+        cmd_len = struct.unpack(">I", src[offset + 4 : offset + 8])[0]
+        if cmd_len < COMMAND_HEADER_LENGTH or not self._available(src, offset, cmd_len):
             return offset, False
 
-        if cmd_type == CMD_DISCONNECT:
-            return offset + cmd_len, True
-        if cmd_type == CMD_SEND_UNRELIABLE:
-            if cmd_len < 4:
-                return offset + cmd_len, False
-            offset += 4
-            cmd_len -= 4
-            new_offset, _ = self._handle_send_reliable(src, offset, cmd_len)
-            return new_offset, True
-        if cmd_type == CMD_SEND_RELIABLE:
-            new_offset, _ = self._handle_send_reliable(src, offset, cmd_len)
-            return new_offset, True
-        if cmd_type == CMD_SEND_FRAGMENT:
-            return self._handle_send_fragment(src, offset, cmd_len), True
-
+        self._stat("commands")
+        body_off = offset + COMMAND_HEADER_LENGTH
+        body_len = cmd_len - COMMAND_HEADER_LENGTH
+        if cmd_type in (CMD_SEND_RELIABLE, CMD_SEND_UNRELIABLE):
+            if cmd_type == CMD_SEND_UNRELIABLE:
+                if body_len < 4:
+                    return offset + cmd_len, False
+                body_off += 4
+                body_len -= 4
+            self._handle_reliable_message(src[body_off : body_off + body_len])
+        elif cmd_type == CMD_SEND_FRAGMENT:
+            self._handle_fragment(src, body_off, body_len)
         return offset + cmd_len, True
 
-    def _handle_send_reliable(self, src: bytes, offset: int, cmd_len: int) -> Tuple[int, bool]:
-        if cmd_len < 2 or not self._available(src, offset, cmd_len):
-            return offset + cmd_len, False
-
-        offset += 1  # signalByte
-        msg_type = src[offset]
-        offset += 1
-        cmd_len -= 2
-
-        if not self._available(src, offset, cmd_len):
-            return offset + cmd_len, False
-
+    def _handle_reliable_message(self, body: bytes) -> None:
+        if len(body) < 2:
+            self._stat("malformed")
+            return
+        magic = body[0]
+        msg_type = body[1]
+        if magic not in (0xF3, 0x01):
+            self._stat("malformed")
+            return
+        self._stat("messages")
+        low = msg_type & 0x7F
         if msg_type & 0x80:
-            # wire-байт: бит 0x80 = тело зашифровано, младшие 7 бит = тип (2/3/4)
-            self._handle_encrypted_message(src, offset, cmd_len, msg_type & 0x7F)
-            return offset + cmd_len, True
+            self._stat("encrypted")
+            self._handle_encrypted_message(body[2:], low)
+        else:
+            self._dispatch_message(low, body[2:])
 
-        data = src[offset : offset + cmd_len]
-        offset += cmd_len
-
-        if msg_type == MSG_REQUEST:
-            self._dispatch_request(data)
-        elif msg_type in (MSG_RESPONSE, MSG_RESPONSE_ALT):
-            self._dispatch_response(data)
-        elif msg_type == MSG_EVENT:
-            self._dispatch_event(data)
-
-        return offset, True
-
-    def _handle_encrypted_message(self, src: bytes, offset: int, cmd_len: int, msg_low: int) -> None:
-        """Зашифрованное сообщение: тело после signalByte/wire — шифротекст."""
-        data = src[offset : offset + cmd_len]
-        plain = self._decrypt_with_refresh(data)
+    def _handle_encrypted_message(self, data: bytes, msg_low: int) -> None:
+        plain = self._decrypt_with_refresh(data, msg_low)
         if plain is None:
-            return  # ключей нет — пакет пропускается (без очереди)
+            self._stat("encrypted_fail")
+            return
+        self._stat("encrypted_ok")
         self._dispatch_encrypted_plain(plain, msg_low)
 
-    def _dispatch_encrypted_plain(self, plain: bytes, msg_low: int) -> None:
-        """Открытый текст зашифрованного сообщения -> коллбэки."""
-        op_code = _extract_op_code(plain, msg_low)
+    def _dispatch_message(self, low: int, data: bytes) -> None:
+        if low in (MSG_REQUEST, 6):
+            op, params, ok = _parse_request(data)
+            if not ok:
+                self._stat("malformed")
+                return
+        elif low in (MSG_RESPONSE, MSG_RESPONSE_ALT):
+            op, rc, dbg, params, ok = _parse_response(data)
+            if not ok:
+                self._stat("malformed")
+                return
+            self._stat("responses")
+            records = [r for r in _extract_json_records(data, params) if isinstance(r, dict)]
+            if records and self.on_encrypted:
+                self._stat("json_records", len(records))
+                self.on_encrypted(_op_from_message(low, op, params), records)
+                return
+            if self.on_response:
+                self.on_response(_op_from_message(low, op, params), rc, dbg, params)
+            return
+        elif low == MSG_EVENT:
+            op, params, ok = _parse_event(data)
+            if not ok:
+                self._stat("malformed")
+                return
+            self._stat("events")
+            records = [r for r in _extract_json_records(data, params) if isinstance(r, dict)]
+            if records and self.on_encrypted:
+                self._stat("json_records", len(records))
+                self.on_encrypted(_op_from_message(low, op, params), records)
+                return
+            if self.on_event:
+                self.on_event(_op_from_message(low, op, params), params)
+            return
+        else:
+            return
 
-        records = _extract_json_records(plain)
+        self._stat("requests")
+        records = [r for r in _extract_json_records(data, params) if isinstance(r, dict)]
         if records and self.on_encrypted:
-            try:
-                self.on_encrypted(op_code, records)
-            except Exception:
-                pass
+            self._stat("json_records", len(records))
+            self.on_encrypted(_op_from_message(low, op, params), records)
             return
-
-        # не-JSON тело (мелкие Photon-таблицы) — обычный диспетчер
-        params = None
-        for cand in (plain, plain[1:] if len(plain) > 1 else b""):
-            try:
-                parsed = deserialize_parameter_table(cand)
-                if isinstance(parsed, dict) and parsed and (253 in parsed or 252 in parsed):
-                    params = parsed
-                    break
-            except Exception:
-                continue
-        if params is None:
-            return
-        try:
-            if msg_low == MSG_REQUEST:
-                if self.on_request:
-                    self.on_request(params.get(253), params)
-            elif msg_low in (MSG_RESPONSE, MSG_RESPONSE_ALT):
-                if self.on_response:
-                    self.on_response(params.get(253), 0, "", params)
-            elif msg_low == MSG_EVENT:
-                if self.on_event:
-                    self.on_event(params.get(252), params)
-        except Exception:
-            pass
-
-    def _dispatch_request(self, data: bytes) -> None:
-        if len(data) < 1:
-            return
-        params = deserialize_parameter_table(data[1:])
-        op_code = params.get(253)
         if self.on_request:
-            self.on_request(op_code, params)
+            self.on_request(_op_from_message(low, op, params), params)
 
-    def _dispatch_response(self, data: bytes) -> None:
-        if len(data) < 3:
+    def _dispatch_encrypted_plain(self, plain: bytes, low: int) -> None:
+        op = None
+        rc = 0
+        dbg = ""
+        params: Dict[int, Any] = {}
+        ok = False
+        if low == MSG_EVENT:
+            op, params, ok = _parse_event(plain)
+        elif low in (MSG_REQUEST, 6):
+            op, params, ok = _parse_request(plain)
+        elif low in (MSG_RESPONSE, MSG_RESPONSE_ALT):
+            op, rc, dbg, params, ok = _parse_response(plain)
+
+        if low == MSG_EVENT:
+            self._stat("events")
+        elif low in (MSG_REQUEST, 6):
+            self._stat("requests")
+        elif low in (MSG_RESPONSE, MSG_RESPONSE_ALT):
+            self._stat("responses")
+
+        records = [r for r in _extract_json_records(plain, params if ok else None)
+                   if isinstance(r, dict)]
+        if records and self.on_encrypted:
+            self._stat("json_records", len(records))
+            self.on_encrypted(_op_from_message(low, op, params), records)
             return
-        op_code = data[0]
-        return_code = struct.unpack("<h", data[1:3])[0]
 
-        buf = io.BytesIO(data[3:])
-        debug_msg = ""
-        if buf.getbuffer().nbytes - buf.tell() > 0:
-            tc_b = buf.read(1)
-            if tc_b:
-                val = _deserialize(buf, tc_b[0])
-                if isinstance(val, str):
-                    debug_msg = val
-                elif isinstance(val, list) and all(isinstance(x, str) for x in val):
-                    # Albion иногда кладёт сюда массив строк (данные рынка)
-                    params = {0: val}
-                    if self.on_response:
-                        self.on_response(op_code, return_code, "", params)
-                    return
+        if not ok:
+            params = {}
+            if plain and plain[0] == 1:
+                try:
+                    params = deserialize_parameter_table(plain[1:])
+                except Exception:
+                    params = {}
+            if not params:
+                self._stat("malformed")
+                return
 
-        params = _read_parameter_table_from_buf(buf)
-        op_code = params.get(253)
-        if self.on_response:
-            self.on_response(op_code, return_code, debug_msg, params)
+        code = _op_from_message(low, op, params)
+        if low == MSG_EVENT:
+            if self.on_event:
+                self.on_event(code, params)
+        elif low in (MSG_REQUEST, 6):
+            if self.on_request:
+                self.on_request(code, params)
+        elif low in (MSG_RESPONSE, MSG_RESPONSE_ALT):
+            if self.on_response:
+                self.on_response(code, rc, dbg, params)
 
-    def _dispatch_event(self, data: bytes) -> None:
-        if len(data) < 1:
+    def _handle_fragment(self, src: bytes, offset: int, body_len: int) -> None:
+        if body_len < FRAGMENT_HEADER_LENGTH:
+            self._stat("malformed")
             return
-        params = deserialize_parameter_table(data[1:])
-        code = params.get(252)
-        if self.on_event:
-            self.on_event(code, params)
+        self._stat("fragments")
+        start_seq, frag_count, frag_num, total_len, frag_offset = struct.unpack(
+            ">IIIII", src[offset : offset + FRAGMENT_HEADER_LENGTH]
+        )
+        frag = src[offset + FRAGMENT_HEADER_LENGTH : offset + body_len]
+        if (frag_count <= 0 or frag_count > 4096 or frag_num >= frag_count
+                or total_len <= 0 or total_len > MAX_SEGMENT_TOTAL_LENGTH
+                or frag_offset + len(frag) > total_len):
+            self._stat("malformed")
+            return
 
-    def _handle_send_fragment(self, src: bytes, offset: int, cmd_len: int) -> int:
-        if cmd_len < FRAGMENT_HEADER_LENGTH or not self._available(src, offset, FRAGMENT_HEADER_LENGTH):
-            return offset + cmd_len
-
-        start_seq = struct.unpack(">I", src[offset : offset + 4])[0]
-        offset += 4
-        cmd_len -= 4
-        offset += 4  # fragmentCount
-        cmd_len -= 4
-        offset += 4  # fragmentNumber
-        cmd_len -= 4
-        total_len = struct.unpack(">I", src[offset : offset + 4])[0]
-        offset += 4
-        cmd_len -= 4
-        frag_offset = struct.unpack(">I", src[offset : offset + 4])[0]
-        offset += 4
-        cmd_len -= 4
-        frag_len = cmd_len
-
-        if frag_len < 0 or not self._available(src, offset, frag_len):
-            return offset + frag_len
-
-        if start_seq not in self.pending_segments:
-            if total_len <= 0 or total_len > MAX_SEGMENT_TOTAL_LENGTH:
-                return offset + frag_len
+        seg = self.pending_segments.get(start_seq)
+        if seg is None:
             if len(self.pending_segments) >= MAX_PENDING_SEGMENTS:
                 self._evict_oldest_segment()
-            self.pending_segments[start_seq] = {
+            seg = {
                 "totalLength": total_len,
-                "bytesWritten": 0,
+                "fragCount": frag_count,
                 "payload": bytearray(total_len),
+                "received": set(),
             }
+            self.pending_segments[start_seq] = seg
             self.segment_order.append(start_seq)
 
-        seg = self.pending_segments[start_seq]
-        end = frag_offset + frag_len
+        end = frag_offset + len(frag)
         if end <= len(seg["payload"]):
-            seg["payload"][frag_offset:end] = src[offset : offset + frag_len]
-        offset += frag_len
-        seg["bytesWritten"] += frag_len
+            seg["payload"][frag_offset:end] = frag
+            seg["received"].add(frag_num)
 
-        if seg["bytesWritten"] >= seg["totalLength"]:
+        if len(seg["received"]) >= frag_count:
             del self.pending_segments[start_seq]
-            self._handle_send_reliable(bytes(seg["payload"]), 0, len(seg["payload"]))
-
-        return offset
+            self._stat("fragments_ok")
+            self._handle_reliable_message(bytes(seg["payload"]))
 
     def _evict_oldest_segment(self) -> None:
         while self.segment_order:
@@ -1033,54 +1009,6 @@ class PhotonParser:
             if oldest in self.pending_segments:
                 del self.pending_segments[oldest]
                 return
-
-    # ── Вспомогательные методы ──────────────────────────────────────
-    @staticmethod
-    def _get_packet_identity(payload: bytes, offset: int) -> Tuple[int, int, bool]:
-        if not PhotonParser._available(payload, offset, PHOTON_HEADER_LENGTH):
-            return 0, 0, False
-        peer_id = struct.unpack(">h", payload[offset : offset + 2])[0]
-        challenge = struct.unpack(">i", payload[offset + 8 : offset + 12])[0]
-        return peer_id, challenge, True
-
-    @staticmethod
-    def _matches_identity(payload: bytes, offset: int, expected_peer_id: int, expected_challenge: int) -> bool:
-        peer_id, challenge, ok = PhotonParser._get_packet_identity(payload, offset)
-        return ok and peer_id == expected_peer_id and challenge == expected_challenge
-
-    @staticmethod
-    def _get_packet_length(payload: bytes, offset: int) -> Tuple[int, bool, bool]:
-        if not PhotonParser._available(payload, offset, PHOTON_HEADER_LENGTH):
-            return 0, False, False
-
-        flags = payload[offset + 2]
-        if flags == FLAG_ENCRYPTED:
-            return len(payload) - offset, True, True
-
-        header_len = PHOTON_HEADER_LENGTH
-        if flags == FLAG_CRC_ENABLED:
-            header_len += CRC_FIELD_LENGTH
-
-        if not PhotonParser._available(payload, offset, header_len):
-            return 0, False, False
-
-        command_count = payload[offset + 3]
-        if command_count == 0:
-            return 0, False, False
-
-        cmd_offset = offset + header_len
-        for _ in range(command_count):
-            if not PhotonParser._available(payload, cmd_offset, COMMAND_HEADER_LENGTH):
-                return 0, False, False
-            cmd_len = struct.unpack(">I", payload[cmd_offset + 4 : cmd_offset + 8])[0]
-            if cmd_len < COMMAND_HEADER_LENGTH or not PhotonParser._available(payload, cmd_offset, cmd_len):
-                return 0, False, False
-            cmd_offset += cmd_len
-
-        length = cmd_offset - offset
-        if length < header_len:
-            return 0, False, False
-        return length, False, True
 
     @staticmethod
     def _calculate_crc(data: bytes) -> int:
@@ -1098,3 +1026,7 @@ class PhotonParser:
     @staticmethod
     def _available(src: bytes, offset: int, count: int) -> bool:
         return 0 <= offset and offset + count <= len(src)
+
+
+# Совместимость со старым именем (collect_prices.py).
+_refresh_keys = refresh_keys

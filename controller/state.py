@@ -38,23 +38,24 @@ class AuctionState:
 
     # def 
 
-    # def old_update_prices(self, params):
-    #     try:
-    #         first_order = params[0]
-    #     except Exception:
-    #         if self._last_order_book_type == 'offer': self._last_buy_update = time()
-    #         else: self._last_sell_update = time()
-    #         return
-    #     self._last_order_book_type = first_order['AuctionType']
-    #     price = int(first_order.get('UnitPriceSilver') / 10000)
-    #     if first_order['AuctionType'] == 'offer':
-    #         self.sell_price = price
-    #         self.sell_item_name = first_order['ItemTypeId']
-    #         self._last_sell_update = time()
-    #     else:
-    #         self.buy_item_name = first_order['ItemTypeId']
-    #         self.buy_price = price
-    #         self._last_buy_update = time()
+    def update_prices(self, params):
+        try:
+            first_order = params[0]
+        except Exception:
+            if self._last_order_book_type == 'offer': self._last_buy_update = time()
+            else: self._last_sell_update = time()
+            return
+        self._last_order_book_type = first_order['AuctionType']
+        price = int(first_order.get('UnitPriceSilver') / 10000)
+        print(price)
+        if first_order['AuctionType'] == 'offer':
+            self.sell_price = price
+            self.sell_item_name = first_order['ItemTypeId']
+            self._last_sell_update = time()
+        else:
+            self.buy_item_name = first_order['ItemTypeId']
+            self.buy_price = price
+            self._last_buy_update = time()
 
     @property
     def buy_full_loaded(self):

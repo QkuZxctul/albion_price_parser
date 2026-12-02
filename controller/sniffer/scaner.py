@@ -69,10 +69,23 @@ def packet_processor(packet):
         print("⚠ Ошибка обработки пакета:", e)
 
 
+# def start_sniffing(iface):
+#     print('старт прослушки')
+#     while True:
+#         try:
+#             scapy.all.sniff(iface=iface, filter="udp", prn=packet_processor)
+#         except KeyboardInterrupt:
+#             raise
+#         except Exception as e:
+#             with open('sniff_crash.log', 'a', encoding='utf-8') as f:
+#                 import traceback; f.write(traceback.format_exc() + '\n')
+#             print('⚠ захват упал:', e, '- перезапуск через 3 с')
+#             time.sleep(3)
 
-def start_sniffing():
+
+def start_sniffing(iface):
     print('старт прослушки')
-    scapy.all.sniff(iface='CloudflareWARP', filter="udp", prn=packet_processor)
+    scapy.all.sniff(iface=iface, filter="udp and port 5056", prn=packet_processor)
 
 
 if __name__ == "__main__":
